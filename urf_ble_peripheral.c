@@ -63,13 +63,64 @@ static inline void ble_same_event_response_reset(void)
 // 0 looks to be a better a priori guess - but if connection was lost without getting to ATT stage,
 // we will switch the mode (unless forced via BLE_FORCE_SAME_EVENT_RESPONSE)
 
+// URF_BLE_LL_STRICT_ACK = 1 selects the spec-compliant connection-event handler
+// (ble_conn_rx_strict): SN/NESN tracked independently, duplicates and CRC errors answered
+// with a retransmission instead of silence or an empty PDU, LL control PDUs that arrive while
+// an answer is still queued are NACKed (central resends them) instead of acknowledged and
+// dropped, pending responses go out on any packet (not only after an empty one), plus the
+// L2CAP signaling channel, peripheral-initiated Data Length Update and a robust connection
+// update instant. 0 keeps the original handler byte-for-byte.
+#ifndef URF_BLE_LL_STRICT_ACK
+#define URF_BLE_LL_STRICT_ACK 0
+#endif
+
+// LL payload octets we advertise in LL_LENGTH_REQ/RSP (27..251)
+#ifndef URF_BLE_LL_MAX_OCTETS
+#define URF_BLE_LL_MAX_OCTETS 64
+#endif
+#if URF_BLE_LL_MAX_OCTETS < 27 || URF_BLE_LL_MAX_OCTETS > 251
+#error "URF_BLE_LL_MAX_OCTETS must be within 27..251"
+#endif
+
 sATT_link att_link;
 sSMP_link smp_link;
+
+// Data Length Update state (per connection)
+static volatile uint16_t ble_peer_max_rx_octets = 27; //what the central can receive from us
+static volatile uint8_t ble_dle_state = 0; //0 unknown, 1 our LL_LENGTH_REQ queued/sent, 2 done
+static volatile uint8_t ble_dle_req_wanted = 0;
+
+// L2CAP LE signaling (CID 5), strict handler only
+static volatile uint8_t l2cap_sig_pending = 0;
+static volatile uint8_t conn_param_req_wanted = 0;
+static volatile int8_t conn_param_result = -1; //-1 none, 0 accepted, 1 rejected, 2 command rejected
+#if URF_BLE_LL_STRICT_ACK
+static uint8_t l2cap_sig_buf[16];
+static uint8_t l2cap_sig_len = 0;
+static uint8_t l2cap_sig_ident = 0;
+static uint16_t conn_param_req[4]; //interval min, interval max (1.25 ms), latency, timeout (10 ms)
+
+static uint8_t ble_ll_tx_unacked = 0; //strict handler: last transmitted PDU not acknowledged yet
+static void ble_strict_reset(void);
+static volatile uint8_t ble_ll_terminate_pending = 0; //LL_TERMINATE_IND received: leave after our ACK is sent
+static volatile uint32_t ble_rx_addr_micros = 0; //ADDRESS time of the packet being received
+static volatile uint32_t ble_ev_anchor_micros = 0; //ADDRESS time of the event's first packet (the central's anchor)
+static volatile uint8_t ble_ev_rx_n = 0; //packets heard in the current connection event
+static uint8_t ble_ll_got_rx = 0;                //any packet received since CONNECT_IND
+static void ble_strict_timing(void);
+#endif
+int ble_LL_terminate_ind();
+extern int ble_LL_pending_answer;
+
+// Scan response AD payload (after AdvA), set by the application
+static uint8_t ble_scan_rsp_data[31];
+static volatile uint8_t ble_scan_rsp_len = 0;
 
 int ble_is_connectable = 1;
 int ble_conn_mode = ble_mode_off;
 int ble_conn_state = ble_adv_idle;
 int ble_radio_rxtx = ble_radio_off;
+static volatile uint32_t ble_adv_addr_micros = 0; //ADDRESS of the last packet heard while advertising (ble_prepare_cpu_stall)
 int ble_current_channel = 37;
 
 int ble_channel_to_frequency(int channel)
@@ -226,7 +277,7 @@ void ble_init_radio()
 	
 	NRF52_PCNF1_REG conf1;
 	conf1.reg = 0;
-	conf1.max_length = 250;
+	conf1.max_length = (URF_BLE_LL_MAX_OCTETS > 250) ? 251 : 250; //LL payloads longer than MAXLEN get truncated
 	conf1.added_length = 0; 
 	conf1.addr_len = 3;
 	conf1.endian = 0; //need to confirm
@@ -259,6 +310,11 @@ void ble_init_radio()
 	NRF_RADIO->INTENCLR = 0xFFFF; //clear all
 //	NRF_RADIO->INTENSET = 0b01000; //END event
 	NRF_RADIO->INTENSET = 0b01010; //END + ADDRESS
+#if URF_BLE_LL_STRICT_ACK
+	//cycle counter for ble_get_tx_setup_max_us()
+	CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+	DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+#endif
 	NVIC_SetPriority(RADIO_IRQn, 0);
 	NVIC_EnableIRQ(RADIO_IRQn);
 	
@@ -281,6 +337,14 @@ uint32_t ble_get_hop_time_mcs()
 
 void ble_LL_hop()
 {
+#if URF_BLE_LL_STRICT_ACK
+	if(ble_ll_terminate_pending) //the ACK never went out (TX aborted): leave anyway
+	{
+		ble_ll_terminate_pending = 0;
+		ble_LL_terminate_ind();
+		return;
+	}
+#endif
 	int had_change = 0;	
 	uint8_t chan = ble_LL_get_next_channel(&ll_link);
 	if(ll_link_update.interval > 0) //pending change
@@ -292,8 +356,15 @@ void ble_LL_hop()
 				for(int x = 0; x < 5; x++)
 					ll_link.chan_map[x] = ll_link_update.chan_map[x];
 				ble_LL_update_channel_map(&ll_link);
+#if URF_BLE_LL_STRICT_ACK
+				//the instant event already uses the new map: remap the *unmapped* channel with it
+				chan = ll_link.last_channel;
 				if(!ble_LL_is_channel_used(&ll_link, chan))
 					chan = ble_LL_channel_map[chan%ble_LL_channel_count];
+#else
+				if(!ble_LL_is_channel_used(&ll_link, chan))
+					chan = ble_LL_channel_map[chan%ble_LL_channel_count];
+#endif
 
 				ll_link_update.interval = 0;
 				
@@ -308,7 +379,17 @@ void ble_LL_hop()
 				ll_link.latency = ll_link_update.latency;
 				ble_conn_state = ble_conn_init;
 				ll_link_update.interval = 0; //clear pending
+#if URF_BLE_LL_STRICT_ACK
+				//We hop ~800 us before the old anchor; the central's first packet with the new
+				//parameters comes WinOffset (+ up to WinSize) later. The radio keeps listening until
+				//the next hop, and the first received packet re-anchors (ble_conn_init). If that
+				//packet is lost, keep hopping at the new interval instead of stalling on one channel
+				//(the old 131 ms pause desynchronised the hop sequence and dropped the link).
+				schedule_event_delayed(((uint32_t)ll_link_update.offset + ll_link.interval)*1250*16,
+					(uint32_t)ll_link.interval*1250*16, ble_LL_hop, 1);
+#else
 				schedule_event(0x1FFFFF, ble_LL_hop, 1); //effectively pause timer for 2 seconds
+#endif
 				had_change = 1;
 			}
 		}
@@ -325,6 +406,9 @@ void ble_LL_hop()
 	ll_link.event_count++;
 
 	hop_time_mcs = micros();
+#if URF_BLE_LL_STRICT_ACK
+	ble_ev_rx_n = 0;
+#endif
 	
 	NRF_RADIO->PACKETPTR = (uint32_t)ble_rx_buffer;
 	if(ll_link.encr.enabled == 3)
@@ -381,13 +465,27 @@ void ble_LL_hop()
 	if(ble_conn_state == ble_conn_wait)
 	{
 		ble_conn_state = ble_conn_init;
+#if URF_BLE_LL_STRICT_ACK
+		//The central's first packet can come anywhere in the transmit window. If it is lost the
+		//central carries on with event 1, 2, ... on the next channels: follow it, one hop per interval,
+		//until a packet re-anchors us (staying on this channel made every first-packet loss fatal).
+		schedule_event((uint32_t)ll_link.interval*1250*16, ble_LL_hop, 1);
+#else
 		schedule_event(0x2FFFFF, ble_LL_hop, 1); //effectively pause timer for 3 seconds - if nothing will happen, that will be used as timeout
+#endif
 #ifdef BLE_DEBUG_PRINTS
 		uprintf("waiting for rx event or timeout (%d)\n", chan, ll_link.timeout);
 #endif
 	}
 	uint32_t ms = millis();
+#if URF_BLE_LL_STRICT_ACK
+	//Core spec: not established within 6 events, or connSupervisionTimeout without a valid packet
+	int ll_lost = ble_ll_got_rx ? (ms - ll_link.last_rx_event_time > (uint32_t)ll_link.timeout*10)
+	                            : (ll_link.event_count > 6 && ble_conn_state != ble_conn_wait);
+	if(ll_lost)
+#else
 	if(ms - ll_link.last_rx_event_time > 1500 + (ll_link.timeout < 1000?ll_link.timeout*10:10000))
+#endif
 	{
 		ble_conn_mode = ble_mode_advertising;
 		schedule_event_stop();
@@ -420,7 +518,20 @@ void ble_LL_start_connect()
 	att_link.mtu = ATT_MTU_DEFAULT;
 	att_link.response_pending = 0;
 	att_link.mtu_change_pending = 0;
-	
+
+	ble_peer_max_rx_octets = 27;
+	ble_dle_state = 0;
+	ble_dle_req_wanted = 0;
+	l2cap_sig_pending = 0;
+	conn_param_req_wanted = 0;
+	conn_param_result = -1;
+#if URF_BLE_LL_STRICT_ACK
+	ble_strict_reset();
+	ble_LL_pending_answer = -1; //never carry an answer over from a previous connection
+	ble_ll_got_rx = 0;
+	ble_ll_terminate_pending = 0;
+#endif
+
 	
 	ble_LL_update_channel_map(&ll_link);
 //	ll_link.last_channel = ble_LL_get_next_channel(&ll_link);
@@ -467,7 +578,11 @@ uint8_t ble_LL_pending_response[32];
 int ble_LL_feature_rsp(volatile uint8_t *tx_buf)
 {
 	uint8_t feature_set[8] = {0,0,0,0,0,0,0,0};
+#if URF_BLE_LL_STRICT_ACK
+	feature_set[0] = 0b100000; //extended length. No LE encryption: link-layer TX encryption is not implemented
+#else
 	feature_set[0] = 0b100001; //LE encryption, extended length
+#endif
 //	feature_set[0] = 0b000001; //LE encryption
 	tx_buf[3] = LL_FEATURE_RSP;
 	for(int x = 0; x < 8; x++)
@@ -507,10 +622,17 @@ int ble_LL_version_ind(volatile uint8_t *tx_buf)
 int ble_LL_length_rsp(volatile uint8_t *tx_buf)
 {
 	tx_buf[3] = LL_LENGTH_RSP;
-	int max_rx_len = 64;
+#if URF_BLE_LL_MAX_OCTETS == 64 && !URF_BLE_LL_STRICT_ACK
+	int max_rx_len = 64; //original values
 	int max_rx_time = max_rx_len * 8 * 2;
 	int max_tx_len = 64;
 	int max_tx_time = max_tx_len * 8 * 2;
+#else
+	int max_rx_len = URF_BLE_LL_MAX_OCTETS;
+	int max_rx_time = (max_rx_len + 14) * 8; //1M PHY airtime incl. MIC
+	int max_tx_len = URF_BLE_LL_MAX_OCTETS;
+	int max_tx_time = (max_tx_len + 14) * 8;
+#endif
 	tx_buf[4] = max_rx_len;
 	tx_buf[5] = max_rx_len>>8;
 	tx_buf[6] = max_rx_time;
@@ -527,10 +649,10 @@ int ble_LL_length_rsp(volatile uint8_t *tx_buf)
 int ble_LL_length_req_send(volatile uint8_t *tx_buf)
 {
 	tx_buf[3] = LL_LENGTH_REQ;
-	int max_rx_len = 115;
-	int max_rx_time = max_rx_len * 8 * 2;
-	int max_tx_len = 115;
-	int max_tx_time = max_tx_len * 8 * 2;
+	int max_rx_len = URF_BLE_LL_MAX_OCTETS;
+	int max_rx_time = (max_rx_len + 14) * 8; //1M PHY airtime incl. MIC
+	int max_tx_len = URF_BLE_LL_MAX_OCTETS;
+	int max_tx_time = (max_tx_len + 14) * 8;
 	tx_buf[4] = max_rx_len;
 	tx_buf[5] = max_rx_len>>8;
 	tx_buf[6] = max_rx_time;
@@ -678,6 +800,8 @@ int ble_LL_version_ind_req()
 	{
 		if(manufacturer_id == 0x0F) //Broadcomm, iphones, macs
 			ble_ll_same_event_response = 1;
+		if(manufacturer_id == 0x4C) //Apple - iPhone 17 family (N1 chip) no longer uses Broadcom controllers
+			ble_ll_same_event_response = 1;
 		if(manufacturer_id == 0x75) //Samsung
 			ble_ll_same_event_response = 0;
 	}
@@ -726,11 +850,21 @@ int ble_LL_connect_update_req()
 #endif
 	return -1;
 }
+// LL_LENGTH_REQ / LL_LENGTH_RSP payload: MaxRxOctets, MaxRxTime, MaxTxOctets, MaxTxTime
+static void ble_LL_store_peer_length(void)
+{
+	int peer_rx = ble_rx_buffer[4] | (ble_rx_buffer[5]<<8);
+	if(peer_rx < 27) peer_rx = 27;
+	if(peer_rx > 251) peer_rx = 251;
+	ble_peer_max_rx_octets = peer_rx;
+	ble_dle_state = 2;
+}
 int ble_LL_length_req()
 {
 #ifdef BLE_DEBUG_PRINTS
 	uprintf("LL_LEN\n");
 #endif
+	ble_LL_store_peer_length();
 	return LL_LENGTH_RSP;
 }
 int ble_LL_length_rsp_process()
@@ -740,7 +874,12 @@ int ble_LL_length_rsp_process()
 	pos += 2;
 	pos += 2;
 	int sz2 = ble_rx_buffer[pos] | (ble_rx_buffer[pos+1]<<8);
+	(void)sz1; (void)sz2;
+	ble_LL_store_peer_length();
+#if !URF_BLE_LL_STRICT_ACK
 	ble_update_our_mtu(sz1); //for us it mostly matters how long can be outgoing packets
+#endif
+	//strict: LL payload size and ATT MTU are independent; the app reads both
 #ifdef BLE_DEBUG_PRINTS
 	uprintf("LL_LEN RSP %d\n", sz1);
 #endif
@@ -785,7 +924,18 @@ int ble_LL_unknown_process()
 {
 //	if(ble_rx_buffer[4] == LL_FEATURE_REQ)
 //		return LL_FEATURE_REQ;
+	if(ble_rx_buffer[4] == LL_LENGTH_REQ) //central doesn't support Data Length Extension: stay at 27
+		ble_dle_state = 2;
 	return -1;
+}
+int ble_LL_reject_process(uint8_t cmd)
+{
+	//LL_REJECT_EXT_IND carries the rejected opcode; LL_REJECT_IND doesn't
+	if(cmd == LL_REJECT_IND_EXT && ble_rx_buffer[4] == LL_LENGTH_REQ)
+		ble_dle_state = 2;
+	if(cmd == LL_REJECT_IND && ble_dle_state == 1)
+		ble_dle_state = 2;
+	return -1; //rejections are never answered
 }
 
 //===============END OF LL packets processors======================
@@ -808,6 +958,20 @@ int ble_LL_process_answer()
 		resp_length = ble_LL_start_enc_rsp(ble_tx_buffer);
 	else if(ble_LL_pending_answer == LL_LENGTH_RSP)
 		resp_length = ble_LL_length_rsp(ble_tx_buffer);
+	else if(ble_LL_pending_answer == LL_LENGTH_REQ) //our own Data Length Update request
+		resp_length = ble_LL_length_req_send(ble_tx_buffer);
+	else if(ble_LL_pending_answer == LL_PING_RSP)
+	{
+		ble_tx_buffer[3] = LL_PING_RSP;
+		resp_length = 1;
+	}
+	else if(ble_LL_pending_answer == LL_REJECT_IND_EXT)
+	{
+		ble_tx_buffer[3] = LL_REJECT_IND_EXT;
+		ble_tx_buffer[4] = ble_LL_pending_response[0]; //rejected opcode
+		ble_tx_buffer[5] = ble_LL_pending_response[1]; //error code
+		resp_length = 3;
+	}
 	else if(ble_LL_pending_answer == LL_UNKNOWN_RSP)
 	{
 		ble_tx_buffer[3] = LL_UNKNOWN_RSP;
@@ -841,6 +1005,11 @@ int ble_LL_process_answer()
 	return resp_length;
 }
 
+static void ble_LL_dispatch_control(uint8_t cmd);
+#if URF_BLE_LL_STRICT_ACK
+static void ble_strict_check_instant(void);
+#endif
+
 void ble_process_LL_control(int is_cc_pack)
 {
 	ble_LL_data_header1 tx_hdr;
@@ -856,12 +1025,40 @@ void ble_process_LL_control(int is_cc_pack)
 		return;
 	}
 	if(!is_cc_pack) return;
-	uint8_t cmd = ble_rx_buffer[3];
+	ble_LL_dispatch_control(ble_rx_buffer[3]);
+	if(ble_ll_same_event_response)
+		if(ble_LL_process_answer() > 0)
+			return;
+
+	ble_tx_buffer[0] = tx_hdr.header;
+	ble_tx_buffer[1] = 0;
+	NRF_RADIO->PACKETPTR = (uint32_t)ble_tx_buffer;
+
+	ble_radio_rxtx = ble_radio_tx;
+}
+
+// Parses one received LL control PDU (opcode in ble_rx_buffer[3]) and sets ble_LL_pending_answer
+static void ble_LL_dispatch_control(uint8_t cmd)
+{
 	ble_LL_pending_answer = -1;
+#if URF_BLE_LL_STRICT_ACK
+	//the reply being sent right now carries the acknowledgment; exit the connection at its TX END
+	if(cmd == LL_TERMINATE_IND) { ble_ll_terminate_pending = 1; ble_LL_pending_answer = -1; }
+#else
 	if(cmd == LL_TERMINATE_IND) ble_LL_pending_answer = ble_LL_terminate_ind();
+#endif
 	else if(cmd == LL_FEATURE_REQ) ble_LL_pending_answer = ble_LL_feature_req();
 	else if(cmd == LL_FEATURE_RSP) ble_LL_pending_answer = -1; //ignore
+#if URF_BLE_LL_STRICT_ACK
+	else if(cmd == LL_ENC_REQ) //not supported in strict mode: reject instead of half-starting encryption
+	{
+		ble_LL_pending_answer = LL_REJECT_IND_EXT;
+		ble_LL_pending_response[0] = LL_ENC_REQ;
+		ble_LL_pending_response[1] = 0x1A; //Unsupported Remote Feature
+	}
+#else
 	else if(cmd == LL_ENC_REQ) ble_LL_pending_answer = ble_LL_enc_req();
+#endif
 	else if(cmd == LL_START_ENC_REQ) ble_LL_pending_answer = ble_LL_start_enc_req();
 	else if(cmd == LL_START_ENC_RSP) ble_LL_pending_answer = ble_LL_start_enc_rsp_req(); //this response is sent from central to peripheral, so for us it is a request despite its name
 	else if(cmd == LL_PAUSE_ENC_REQ) ble_LL_pending_answer = ble_LL_pause_enc_req();
@@ -872,7 +1069,11 @@ void ble_process_LL_control(int is_cc_pack)
 	else if(cmd == LL_LENGTH_REQ) ble_LL_pending_answer = ble_LL_length_req();
 	else if(cmd == LL_LENGTH_RSP) ble_LL_pending_answer = ble_LL_length_rsp_process();
 	else if(cmd == LL_UNKNOWN_RSP) ble_LL_pending_answer = ble_LL_unknown_process();
-	else 
+#if URF_BLE_LL_STRICT_ACK
+	else if(cmd == LL_REJECT_IND || cmd == LL_REJECT_IND_EXT) ble_LL_pending_answer = ble_LL_reject_process(cmd);
+	else if(cmd == LL_PING_RSP) ble_LL_pending_answer = -1;
+#endif
+	else
 	{
 		ble_LL_pending_answer = LL_UNKNOWN_RSP;
 		ble_LL_pending_response[0] = cmd;
@@ -881,15 +1082,9 @@ void ble_process_LL_control(int is_cc_pack)
 		uprintf("LL upk\n");
 #endif
 	}
-	if(ble_ll_same_event_response)
-		if(ble_LL_process_answer() > 0)
-			return;
-
-	ble_tx_buffer[0] = tx_hdr.header;
-	ble_tx_buffer[1] = 0;
-	NRF_RADIO->PACKETPTR = (uint32_t)ble_tx_buffer;
-
-	ble_radio_rxtx = ble_radio_tx;
+#if URF_BLE_LL_STRICT_ACK
+	if(cmd == LL_CHANNEL_MAP_REQ || cmd == LL_CONNECTION_UPDATE_REQ) ble_strict_check_instant();
+#endif
 }
 
 void ble_process_LL_data()
@@ -1057,10 +1252,530 @@ volatile uint32_t avg_hop_to_rx = 800<<8;
 volatile uint32_t rx_micros = 0;
 int hop_noadjust_cnt = 0;
 
+#if URF_BLE_LL_STRICT_ACK
+//===============strict connection-event handler======================
+
+// L2CAP frame being transmitted (4-byte basic header + payload), sent in fragments when it
+// doesn't fit in one LL PDU (peer MaxRxOctets, 27 until the Data Length Update)
+static uint8_t l2tx_buf[4 + 251];
+static uint16_t l2tx_len = 0;
+static uint16_t l2tx_off = 0;
+// L2CAP frame being received in fragments
+static uint8_t l2rx_buf[4 + 251];
+static uint16_t l2rx_len = 0;
+static uint16_t l2rx_need = 0;
+
+static uint32_t ble_tx_setup_max_cycles = 0;
+
+static void ble_strict_reset(void)
+{
+	ble_ll_tx_unacked = 0;
+	l2tx_len = 0;
+	l2tx_off = 0;
+	l2rx_len = 0;
+	l2rx_need = 0;
+}
+
+// Copies an L2CAP payload into the transmit staging buffer
+static void ble_strict_stage_l2cap(uint16_t cid, const volatile uint8_t *payload, int len)
+{
+	l2tx_buf[0] = len;
+	l2tx_buf[1] = len>>8;
+	l2tx_buf[2] = cid;
+	l2tx_buf[3] = cid>>8;
+	for(int x = 0; x < len; x++)
+		l2tx_buf[4+x] = payload[x];
+	l2tx_len = len + 4;
+	l2tx_off = 0;
+}
+
+// Next fragment of the staged frame into tx (header SN/NESN/MD set by the caller)
+static void ble_strict_emit_fragment(volatile uint8_t *tx)
+{
+	int n = l2tx_len - l2tx_off;
+	int maxp = ble_get_max_tx_payload();
+	if(n > maxp) n = maxp;
+	ble_LL_data_header1 h;
+	h.header = 0;
+	h.LLID = (l2tx_off == 0) ? 0b10 : 0b01; //start / continuation
+	tx[0] = h.header;
+	tx[1] = n;
+	tx[2] = 0; //S1
+	for(int x = 0; x < n; x++)
+		tx[3+x] = l2tx_buf[l2tx_off+x];
+	l2tx_off += n;
+	if(l2tx_off >= l2tx_len)
+	{
+		l2tx_len = 0;
+		l2tx_off = 0;
+	}
+}
+
+// Sends an L2CAP payload: straight into tx when it fits one PDU, otherwise staged + fragmented
+static void ble_strict_send_l2cap(volatile uint8_t *tx, uint16_t cid, const volatile uint8_t *payload, int len)
+{
+	if(len + 4 <= ble_get_max_tx_payload())
+	{
+		ble_LL_data_header1 h;
+		h.header = 0;
+		h.LLID = 0b10;
+		tx[0] = h.header;
+		tx[1] = len + 4;
+		tx[2] = 0;
+		tx[3] = len;
+		tx[4] = len>>8;
+		tx[5] = cid;
+		tx[6] = cid>>8;
+		for(int x = 0; x < len; x++)
+			tx[7+x] = payload[x];
+		return;
+	}
+	ble_strict_stage_l2cap(cid, payload, len);
+	ble_strict_emit_fragment(tx);
+}
+
+static void ble_strict_queue_conn_param_req(void)
+{
+	l2cap_sig_ident++;
+	if(l2cap_sig_ident == 0) l2cap_sig_ident = 1;
+	uint8_t *b = l2cap_sig_buf;
+	b[0] = L2CAP_SIG_CONN_PARAM_UPDATE_REQ;
+	b[1] = l2cap_sig_ident;
+	b[2] = 8;
+	b[3] = 0;
+	for(int i = 0; i < 4; i++)
+	{
+		b[4+2*i] = conn_param_req[i];
+		b[5+2*i] = conn_param_req[i]>>8;
+	}
+	l2cap_sig_len = 12;
+	l2cap_sig_pending = 1;
+	conn_param_req_wanted = 0;
+#ifdef BLE_DEBUG_PRINTS
+	uprintf("L2CAP conn param req %d-%d lat %d to %d\n", conn_param_req[0], conn_param_req[1], conn_param_req[2], conn_param_req[3]);
+#endif
+}
+
+//LE signaling response codes (Core Vol 3 Part A 4): Command Reject, Disconnection Rsp, Conn Param
+//Update Rsp, LE Credit Based Connection Rsp, Credit Based Connection/Reconfigure Rsp, and the
+//BR/EDR responses
+static int l2cap_sig_is_response(uint8_t code)
+{
+	switch(code)
+	{
+	case 0x01: case 0x03: case 0x05: case 0x07: case 0x09: case 0x0B: case 0x0D: case 0x0F: case 0x11:
+	case 0x13: case 0x15: case 0x18: case 0x1A:
+		return 1;
+	}
+	return 0;
+}
+
+static void ble_strict_process_signaling(volatile uint8_t *p, int len)
+{
+	if(len < 4) return;
+	uint8_t code = p[0];
+	uint8_t ident = p[1];
+	if(code == L2CAP_SIG_CONN_PARAM_UPDATE_RSP)
+	{
+		if(len >= 6 && ident == l2cap_sig_ident)
+			conn_param_result = ((p[4] | (p[5]<<8)) == 0) ? 0 : 1;
+#ifdef BLE_DEBUG_PRINTS
+		uprintf("L2CAP conn param rsp %d\n", conn_param_result);
+#endif
+		return;
+	}
+	if(code == L2CAP_SIG_COMMAND_REJECT)
+	{
+		if(ident == l2cap_sig_ident) conn_param_result = 2;
+		return;
+	}
+	//Unsolicited responses are dropped, and so is a flow-control credit indication (we have no
+	//credit-based channels). Anything else is a request we don't implement, or an unknown code:
+	//answer "command not understood" so the central's signaling transaction doesn't time out.
+	if(!l2cap_sig_is_response(code) && code != L2CAP_SIG_FLOW_CONTROL_CREDIT_IND)
+	{
+		if(l2cap_sig_pending && l2cap_sig_buf[0] == L2CAP_SIG_CONN_PARAM_UPDATE_REQ)
+			conn_param_req_wanted = 1; //our request gets re-queued after the reject goes out
+		uint8_t *b = l2cap_sig_buf;
+		b[0] = L2CAP_SIG_COMMAND_REJECT;
+		b[1] = ident;
+		b[2] = 2;
+		b[3] = 0;
+		b[4] = 0; //reason 0x0000: command not understood
+		b[5] = 0;
+		l2cap_sig_len = 6;
+		l2cap_sig_pending = 1;
+	}
+}
+
+// One complete L2CAP frame (basic header + payload)
+static void ble_strict_dispatch_l2cap(volatile uint8_t *frame)
+{
+	int l2len = frame[0] | (frame[1]<<8);
+	int cid = frame[2] | (frame[3]<<8);
+	if(cid == 4)
+	{
+		ble_process_ATT(l2len, frame+4, &att_link);
+		ll_link.reached_att_stage = 1;
+	}
+	else if(cid == 6)
+		ble_process_SMP(l2len, frame+4, &smp_link, &ll_link);
+	else if(cid == L2CAP_CID_SIGNALING)
+		ble_strict_process_signaling(frame+4, l2len);
+#ifdef BLE_DEBUG_PRINTS
+	else
+		uprintf("unhandled CID %d\n", cid);
+#endif
+}
+
+// Accepted LL data PDU (LLID 0b10 start / 0b01 continuation) with payload
+static void ble_strict_process_l2cap_pdu(int llid, int plen)
+{
+	if(llid == 0b10)
+	{
+		l2rx_need = 0; //a new start aborts an incomplete frame
+		if(plen < 4) return;
+		int total = 4 + (ble_rx_buffer[3] | (ble_rx_buffer[4]<<8));
+		if(total <= plen)
+		{
+			ble_strict_dispatch_l2cap(ble_rx_buffer+3);
+			return;
+		}
+		if(total > (int)sizeof(l2rx_buf)) return; //larger than our MTU allows: drop
+		for(int x = 0; x < plen; x++)
+			l2rx_buf[x] = ble_rx_buffer[3+x];
+		l2rx_len = plen;
+		l2rx_need = total;
+		return;
+	}
+	if(!l2rx_need) return; //continuation without a start
+	int n = plen;
+	if(l2rx_len + n > l2rx_need) n = l2rx_need - l2rx_len;
+	for(int x = 0; x < n; x++)
+		l2rx_buf[l2rx_len+x] = ble_rx_buffer[3+x];
+	l2rx_len += n;
+	if(l2rx_len >= l2rx_need)
+	{
+		l2rx_need = 0;
+		ble_strict_dispatch_l2cap(l2rx_buf);
+	}
+}
+
+// Fills ble_tx_buffer with the next new PDU (never called for a retransmission).
+// Header SN/NESN/MD are set by the caller. Priority: LL control (separate logical link,
+// may go between L2CAP fragments) > rest of a fragmented L2CAP frame > new L2CAP frames.
+static void ble_strict_build_new_tx(void)
+{
+	volatile uint8_t *tx = ble_tx_buffer;
+	tx[2] = 0; //S1
+
+	// 1. LL control: a queued answer, or our own Data Length Update request
+	if(ble_LL_pending_answer < 0 && ble_dle_req_wanted && ble_dle_state == 0)
+	{
+		ble_LL_pending_answer = LL_LENGTH_REQ;
+		ble_dle_state = 1;
+		ble_dle_req_wanted = 0;
+	}
+	if(ble_LL_pending_answer >= 0)
+	{
+		if(ble_LL_process_answer() > 0)
+			return;
+		ble_LL_pending_answer = -1; //no builder for it: never let it block the control channel
+	}
+
+	// 2. rest of a fragmented L2CAP frame
+	if(l2tx_len > 0)
+	{
+		ble_strict_emit_fragment(tx);
+		return;
+	}
+
+	// 3. L2CAP responses
+	if(att_link.response_pending)
+	{
+		ble_strict_send_l2cap(tx, 4, att_link.response_buf, att_link.response_length);
+		att_link.response_pending = 0;
+		return;
+	}
+	if(smp_link.response_pending)
+	{
+		ble_strict_send_l2cap(tx, 6, smp_link.response_buf, smp_link.response_length);
+		smp_link.response_pending = 0;
+		return;
+	}
+	if(!l2cap_sig_pending && conn_param_req_wanted && ll_link.reached_att_stage)
+		ble_strict_queue_conn_param_req();
+	if(l2cap_sig_pending)
+	{
+		ble_strict_send_l2cap(tx, L2CAP_CID_SIGNALING, l2cap_sig_buf, l2cap_sig_len);
+		l2cap_sig_pending = 0;
+		return;
+	}
+
+	// 4. notifications (truncated to ATT_MTU-3 as the spec requires)
+	int mtu = att_link.mtu;
+	if(mtu > URF_BLE_ATT_MAX_MTU) mtu = URF_BLE_ATT_MAX_MTU;
+	int nlen = ble_att_notification_len(mtu);
+	if(nlen > 0)
+	{
+		if(nlen + 4 <= ble_get_max_tx_payload())
+		{
+			ble_att_build_notification(tx + 7, mtu);
+			ble_LL_data_header1 h;
+			h.header = 0;
+			h.LLID = 0b10;
+			tx[0] = h.header;
+			tx[1] = nlen + 4;
+			tx[3] = nlen;
+			tx[4] = nlen>>8;
+			tx[5] = 4;
+			tx[6] = 0;
+		}
+		else
+		{
+			ble_att_build_notification(l2tx_buf + 4, mtu);
+			l2tx_buf[0] = nlen;
+			l2tx_buf[1] = nlen>>8;
+			l2tx_buf[2] = 4;
+			l2tx_buf[3] = 0;
+			l2tx_len = nlen + 4;
+			l2tx_off = 0;
+			ble_strict_emit_fragment(tx);
+		}
+		return;
+	}
+
+	// 5. SMP key distribution
+	if(ble_check_SMP(&smp_link, &ll_link))
+	{
+		ble_strict_send_l2cap(tx, 6, smp_link.response_buf, smp_link.response_length);
+		smp_link.response_pending = 0;
+		return;
+	}
+
+	// 6. nothing to say: empty PDU
+	ble_LL_data_header1 h;
+	h.header = 0;
+	h.LLID = 0b01;
+	tx[0] = h.header;
+	tx[1] = 0;
+}
+
+// Called at RX END in a connection event. The central gets exactly one PDU back for every
+// packet we receive - including duplicates and CRC failures. (The radio transmits anyway:
+// RX->DISABLED takes ~0 us, so DISABLED->TXEN has fired before this IRQ runs. The old handler
+// "ignored" duplicates by clearing the short too late, sending whatever PACKETPTR pointed to,
+// and answered CRC errors with an empty PDU that replaced an unacknowledged packet.)
+//Anchor tracking from the ADDRESS timestamp of the central's packet, so the packet length
+//doesn't matter (END-based timing moves the anchor by up to 2 ms for a 251-byte packet).
+//We hop BLE_STRICT_HOP_LEAD_US before the expected address: 720 us before the anchor, as before.
+#define BLE_STRICT_HOP_LEAD_US 760
+#define BLE_STRICT_MAX_STEP_US 150
+static void ble_strict_timing(void)
+{
+	uint32_t now = micros();
+	int since_addr = (int)(now - ble_ev_anchor_micros);
+	//the anchor packet may be followed by more packets in this event (MD), but never by a whole interval
+	int ts_ok = (since_addr > 0 && since_addr < (int)ll_link.interval*1250 - BLE_STRICT_HOP_LEAD_US);
+	if(!ts_ok) since_addr = 40; //no usable timestamp: assume an empty packet ended now
+	ble_ll_got_rx = 1;
+	if(ble_conn_state == ble_conn_init) //first packet after CONNECT_IND or a connection update
+	{
+		int delay = (int)ll_link.interval*1250 - BLE_STRICT_HOP_LEAD_US - since_addr;
+		schedule_event_delayed((uint32_t)delay*16, (uint32_t)ll_link.interval*1250*16, ble_LL_hop, 1);
+		ble_conn_state = ble_conn_ok;
+		return;
+	}
+	//Steady state: move the next hop by half the measured error, at most 150 us per event.
+	//Follows clock drift of several hundred ppm; the window opens ~620 us before the expected packet.
+	int err = (int)(ble_ev_anchor_micros - hop_time_mcs) - BLE_STRICT_HOP_LEAD_US;
+	if(ts_ok && err > -700 && err < 2500)
+	{
+		int step = err/2;
+		if(step > BLE_STRICT_MAX_STEP_US) step = BLE_STRICT_MAX_STEP_US;
+		if(step < -BLE_STRICT_MAX_STEP_US) step = -BLE_STRICT_MAX_STEP_US;
+		if(step) schedule_event_shift(step*16);
+	}
+}
+
+// A CHANNEL_MAP_IND / CONNECTION_UPDATE_IND that arrives in or after its instant (the central
+// retransmitted it through a fading burst). ble_LL_hop applies updates when it starts the instant
+// event, so without this the update would wait for the 16-bit counter to wrap (65536 events) while
+// the central has already switched: a half-synchronised link that only meets on shared channels.
+// Called from the RX interrupt, where ll_link.event_count is already the *next* event's counter.
+static void ble_strict_check_instant(void)
+{
+	uint16_t cur = (uint16_t)(ll_link.event_count - 1);
+	uint16_t d = (uint16_t)(ll_link_update.instant - cur);
+	if(d != 0 && d < 32767) return; //instant still ahead: ble_LL_hop applies it
+	if(ll_link_update.interval == 0xFFFF)
+	{
+		//Channel map: the central uses it since the instant; use it from the next event on
+		for(int x = 0; x < 5; x++)
+			ll_link.chan_map[x] = ll_link_update.chan_map[x];
+		ble_LL_update_channel_map(&ll_link);
+		ll_link_update.interval = 0;
+		return;
+	}
+	if(d == 0)
+	{
+		//Connection update, received in the instant event itself: this packet was sent at the
+		//central's new anchor, so take the new parameters now and re-anchor on it
+		ll_link.interval = ll_link_update.interval;
+		ll_link.timeout = ll_link_update.timeout;
+		ll_link.latency = ll_link_update.latency;
+		ll_link_update.interval = 0;
+		ble_conn_state = ble_conn_init;
+		ble_strict_timing(); //conn_init branch: schedules the hops from this packet's address time
+		return;
+	}
+	//Connection update after its instant: the new anchor can't be recovered. Core Vol 6 Part B
+	//5.5.1: the connection is lost. Leave now (after this event's ACK) so advertising restarts
+	//right away instead of following a half-synchronised link until the supervision timeout.
+	ll_link_update.interval = 0;
+	ble_ll_terminate_pending = 1;
+}
+
+// Minimum LL control PDU length (opcode + CtrData) for the opcodes we act on; longer is fine
+static int ble_ll_ctrl_min_len(uint8_t op)
+{
+	switch(op)
+	{
+	case LL_CONNECTION_UPDATE_REQ: return 12;
+	case LL_CHANNEL_MAP_REQ: return 8;
+	case LL_TERMINATE_IND: return 1; //accept a missing error code: leaving is always safe
+	case LL_ENC_REQ: return 23;
+	case LL_FEATURE_REQ: return 9;
+	case LL_FEATURE_RSP: return 9;
+	case LL_VERSION_IND: return 6;
+	case LL_LENGTH_REQ: return 9;
+	case LL_LENGTH_RSP: return 9;
+	case LL_UNKNOWN_RSP: return 2;
+	case LL_REJECT_IND: return 2;
+	case LL_REJECT_IND_EXT: return 3;
+	default: return 1;
+	}
+}
+
+static void ble_conn_rx_strict(void)
+{
+	uint32_t t_start = DWT->CYCCNT;
+	int plen = ble_rx_buffer[1];
+	int pkt_ok = NRF_RADIO->CRCSTATUS ? 1 : 0;
+	if(pkt_ok && ll_link.encr.enabled && plen > 0)
+	{
+		if(NRF_CCM->MICSTATUS == 0)
+		{
+			pkt_ok = 0;
+			encr_cons_err++;
+		}
+		else
+		{
+			encr_cons_err = 0;
+			ll_link.encr.ccm_data.packet_counter_tgt++;
+			if(ll_link.encr.ccm_data.packet_counter_tgt == 0) ll_link.encr.ccm_data.packet_counter_msb_tgt++;
+		}
+	}
+
+	ble_LL_data_header1 rx_hdr;
+	rx_hdr.header = ble_rx_buffer[0];
+	int is_new = 0;
+	if(pkt_ok)
+	{
+		if(rx_hdr.NESN != ll_link.SN) //central acknowledged our last PDU
+		{
+			if(ble_ll_tx_unacked) ll_link.SN = !ll_link.SN;
+			ble_ll_tx_unacked = 0;
+		}
+		is_new = (rx_hdr.SN == ll_link.NESN);
+	}
+	int is_ctrl = (rx_hdr.LLID == 0b11 && plen > 0);
+	int accept = is_new;
+	if(accept && is_ctrl && ble_LL_pending_answer >= 0)
+		accept = 0; //flow control: an LL answer is still queued, NACK so the central resends this PDU
+	if(accept)
+		ll_link.NESN = !ll_link.NESN;
+
+	if(accept && is_ctrl && plen < ble_ll_ctrl_min_len(ble_rx_buffer[3]))
+	{
+		//truncated: answer LL_UNKNOWN_RSP instead of acting on stale buffer bytes
+		ble_LL_pending_answer = LL_UNKNOWN_RSP;
+		ble_LL_pending_response[0] = ble_rx_buffer[3];
+		is_ctrl = 0;
+		plen = 0;
+	}
+	int ctrl_done = 0;
+	if(accept && is_ctrl && ble_ll_same_event_response && ble_rx_buffer[3] != LL_TERMINATE_IND)
+	{
+		ble_LL_dispatch_control(ble_rx_buffer[3]); //parse only - fast enough to answer in this TX
+		ctrl_done = 1;
+	}
+
+	volatile uint8_t *tx = ble_tx_buffer;
+	int is_new_tx = 0;
+	if(ble_ll_tx_unacked)
+	{
+		int n = ble_tx_buffer_pre[1] + 3; //retransmit: same payload and SN, current NESN
+		for(int x = 0; x < n; x++)
+			tx[x] = ble_tx_buffer_pre[x];
+	}
+	else
+	{
+		ble_strict_build_new_tx();
+		ble_ll_tx_unacked = 1;
+		is_new_tx = 1;
+	}
+	ble_LL_data_header1 tx_hdr;
+	tx_hdr.header = tx[0];
+	tx_hdr.NESN = ll_link.NESN;
+	tx_hdr.SN = ll_link.SN;
+	tx_hdr.MD = 0;
+	tx[0] = tx_hdr.header;
+	NRF_RADIO->PACKETPTR = (uint32_t)tx;
+	uint32_t dt = DWT->CYCCNT - t_start;
+	if(dt > ble_tx_setup_max_cycles) ble_tx_setup_max_cycles = dt;
+	ble_radio_rxtx = ble_radio_tx;
+	//The DISABLED->TXEN short has normally fired already. Drop it now so a long ATT job below
+	//can't delay the ADDRESS interrupt past TX END and trigger a second, stray transmission.
+	if(NRF_RADIO->STATE >= RADIO_STATE_STATE_TxRu)
+		NRF_RADIO->SHORTS &= ~RADIO_SHORTS_DISABLED_TXEN_Msk;
+
+	if(is_new_tx)
+	{
+		int n = tx[1] + 3;
+		for(int x = 0; x < n; x++)
+			ble_tx_buffer_pre[x] = tx[x];
+	}
+
+	//payload processing last: whatever it queues goes out at the next opportunity
+	if(accept && plen > 0)
+	{
+		if(is_ctrl)
+		{
+			if(!ctrl_done) ble_LL_dispatch_control(ble_rx_buffer[3]);
+		}
+		else if(rx_hdr.LLID == 0b10 || rx_hdr.LLID == 0b01)
+			ble_strict_process_l2cap_pdu(rx_hdr.LLID, plen);
+	}
+}
+//===============END OF strict connection-event handler======================
+#endif
+
 void ble_conn_irq(int is_address)
 {
 	if(is_address)
 	{
+#if URF_BLE_LL_STRICT_ACK
+		if(ble_radio_rxtx == ble_radio_rx)
+		{
+			ble_rx_addr_micros = micros();
+			//The central always opens an event at its anchor and sends nothing more unless we
+			//answered, so the first access-address match after a hop is the anchor packet
+			if(ble_ev_rx_n == 0) ble_ev_anchor_micros = ble_rx_addr_micros;
+			if(ble_ev_rx_n < 255) ble_ev_rx_n++;
+			return;
+		}
+#endif
 		if(ble_radio_rxtx == ble_radio_tx)
 		{
 			NRF_RADIO->SHORTS &= ~RADIO_SHORTS_DISABLED_TXEN_Msk;
@@ -1069,7 +1784,13 @@ void ble_conn_irq(int is_address)
 		return;
 	}
 	if(ble_radio_rxtx == ble_radio_rx)
-	{		
+	{
+#if URF_BLE_LL_STRICT_ACK
+		if(ble_ev_rx_n <= 1) ble_strict_timing(); //later packets of the event say nothing about the anchor
+		if(NRF_RADIO->CRCSTATUS) ll_link.last_rx_event_time = millis(); //supervision: valid packets only
+		ble_conn_rx_strict();
+		return;
+#endif
 		rx_micros = micros();
 		int dt = rx_micros - hop_time_mcs;
 		if(dt > 650 && dt < 950) //only normal events
@@ -1259,6 +1980,14 @@ tx_encryption_part:
 		}
 #endif
 		NRF_RADIO->PACKETPTR = (uint32_t)ble_rx_buffer;
+#if URF_BLE_LL_STRICT_ACK
+		if(ble_ll_terminate_pending) //ACK of LL_TERMINATE_IND is out
+		{
+			ble_ll_terminate_pending = 0;
+			ble_LL_terminate_ind();
+			return;
+		}
+#endif
 		if(0)if(ll_link.encr.enabled == 1)
 		{
 			NRF_RADIO->PACKETPTR = (uint32_t)ble_rx_buffer_encr;
@@ -1275,6 +2004,15 @@ tx_encryption_part:
 	}
 }
 
+#if URF_BLE_LL_STRICT_ACK
+//Keep listening on the advertising channel, armed (END->DISABLED->TXEN) to answer a SCAN_REQ.
+//rf_mode_rx_only() alone leaves the radio in RXIDLE after the next packet: deaf until the next ADV.
+#define BLE_ADV_LISTEN() do { rf_mode_rx_only(); \
+	NRF_RADIO->SHORTS |= RADIO_SHORTS_END_DISABLE_Msk | RADIO_SHORTS_DISABLED_TXEN_Msk; } while(0)
+#else
+#define BLE_ADV_LISTEN() rf_mode_rx_only()
+#endif
+
 void ble_adv_irq()
 {
 	if(ble_radio_rxtx & ble_radio_tx) //sending complete
@@ -1282,7 +2020,7 @@ void ble_adv_irq()
 		NRF_RADIO->PACKETPTR = (uint32_t)ble_rx_buffer;
 		if(ble_is_connectable) rf_mode_rx_only();
 		NRF_RADIO->SHORTS |= RADIO_SHORTS_END_DISABLE_Msk;
-		NRF_RADIO->SHORTS |= RADIO_SHORTS_DISABLED_TXEN_Msk;
+		NRF_RADIO->SHORTS |= RADIO_SHORTS_DISABLED_TXEN_Msk; //END->DISABLED->TXEN: SCAN_RSP goes out T_IFS after a SCAN_REQ
 		ble_radio_rxtx = ble_radio_rx;
 		ble_conn_state = ble_adv_sent;
 		return;
@@ -1297,6 +2035,14 @@ void ble_adv_irq()
 		ble_last_rx_pack_len = plen;
 		ble_last_rx_pack_id++;
 		ble_last_rx_pack_crc = NRF_RADIO->CRCSTATUS;
+#if URF_BLE_LL_STRICT_ACK
+		//a corrupted CONNECT_IND would start a connection with garbage parameters
+		if(!NRF_RADIO->CRCSTATUS)
+		{
+			if(ble_is_connectable) BLE_ADV_LISTEN();
+			return;
+		}
+#endif
 		
 		if(hdr.type == BLE_SCAN_REQ_TYPE && ble_conn_state == ble_adv_sent)
 		{
@@ -1308,7 +2054,7 @@ void ble_adv_irq()
 			if(!our_dev || !ble_is_connectable)
 			{
 				ble_conn_state = prev_ble_state;
-				if(ble_is_connectable) rf_mode_rx_only(); //continue listening
+				if(ble_is_connectable) BLE_ADV_LISTEN(); //continue listening
 #ifdef BLE_DEBUG_PRINTS
 				uprintf("scan req to another device\n");
 #endif
@@ -1318,7 +2064,13 @@ void ble_adv_irq()
 			for(int x = 0; x < 6; x++)
 				incoming_mac[x] = ble_rx_buffer[3+x];
 			uint8_t pdu[40];
-			int pdu_len = ble_prepare_adv_pdu(pdu, 6, ll_link.our_mac, BLE_SCAN_RSP_TYPE, hdr.tx_addr, 1);
+			uint8_t sr_payload[6+31]; //AdvA + scan response data
+			for(int x = 0; x < 6; x++)
+				sr_payload[x] = ll_link.our_mac[x];
+			int sr_len = ble_scan_rsp_len;
+			for(int x = 0; x < sr_len; x++)
+				sr_payload[6+x] = ble_scan_rsp_data[x];
+			int pdu_len = ble_prepare_adv_pdu(pdu, 6 + sr_len, sr_payload, BLE_SCAN_RSP_TYPE, hdr.tx_addr, 1);
 			ble_LL_respond_PDU(BLE_ADV_ADDR, pdu_len, pdu, ble_current_channel);
 			ble_conn_state = ble_adv_scan_response;
 			return;
@@ -1331,7 +2083,7 @@ void ble_adv_irq()
 			if(!our_dev)
 			{
 				ble_conn_state = ble_adv_sent;
-				rf_mode_rx_only(); //continue listening
+				BLE_ADV_LISTEN(); //continue listening
 				return;
 			}
 			for(int x = 0; x < 6; x++)
@@ -1369,7 +2121,12 @@ void ble_adv_irq()
 			ll_link.sca = ble_rx_buffer[lppos]>>5;
 			ll_link_update.interval = 0; //mark as unused
 			if(ll_link.offset > 10000) //suspiciously long, igonre it
+			{
+#if URF_BLE_LL_STRICT_ACK
+				BLE_ADV_LISTEN(); //otherwise the armed TX would echo the CONNECT_IND
+#endif
 				return;
+			}
 			ble_LL_start_connect();
 			ble_clear_notifications(&att_link);
 #ifdef BLE_DEBUG_PRINTS
@@ -1377,7 +2134,7 @@ void ble_adv_irq()
 #endif
 			return;
 		}
-		if(ble_is_connectable) rf_mode_rx_only(); //default: continue listening
+		if(ble_is_connectable) BLE_ADV_LISTEN(); //default: continue listening
 	}
 }
 
@@ -1399,6 +2156,8 @@ void ble_radio_irq()
 		NRF_RADIO->EVENTS_ADDRESS = 0;
 		if(ble_conn_mode == ble_mode_connection)
 			ble_conn_irq(1);
+		else
+			ble_adv_addr_micros = micros(); //see ble_prepare_cpu_stall()
 	}
 	if(NRF_RADIO->EVENTS_END)// && (NRF_RADIO->INTENSET & RADIO_INTENSET_END_Msk))
 	{
@@ -1475,4 +2234,108 @@ int ble_peripheral_in_pairing()
 int ble_get_current_MTU()
 {
 	return att_link.mtu;
+}
+
+void ble_set_scan_response_data(const uint8_t *data, int len)
+{
+	if(len < 0) len = 0;
+	if(len > 31) len = 31;
+	__disable_irq();
+	for(int x = 0; x < len; x++)
+		ble_scan_rsp_data[x] = data[x];
+	ble_scan_rsp_len = len;
+	__enable_irq();
+}
+
+void ble_request_data_length(void)
+{
+	if(ble_conn_mode == ble_mode_connection && ble_dle_state == 0)
+		ble_dle_req_wanted = 1;
+}
+
+int ble_request_conn_params(uint16_t interval_min, uint16_t interval_max, uint16_t latency, uint16_t timeout)
+{
+#if URF_BLE_LL_STRICT_ACK
+	if(ble_conn_mode != ble_mode_connection) return -1;
+	//Core spec ranges (Vol 3 Part A 4.20 / Vol 6 Part B 4.5.2): never put invalid values on air
+	if(interval_min < 6 || interval_max > 3200 || interval_min > interval_max) return -2;
+	if(latency > 499 || timeout < 10 || timeout > 3200) return -2;
+	if((uint32_t)timeout*10000 <= (uint32_t)(1 + latency)*interval_max*1250*2) return -2;
+	__disable_irq();
+	conn_param_req[0] = interval_min;
+	conn_param_req[1] = interval_max;
+	conn_param_req[2] = latency;
+	conn_param_req[3] = timeout;
+	conn_param_result = -1;
+	conn_param_req_wanted = 1;
+	__enable_irq();
+	return 0;
+#else
+	(void)interval_min; (void)interval_max; (void)latency; (void)timeout;
+	return -1; //the original handler can't send on the L2CAP signaling channel
+#endif
+}
+
+int ble_get_conn_param_result(void)
+{
+	return conn_param_result;
+}
+
+#ifndef BLE_CPU_STALL_MARGIN_US
+#define BLE_CPU_STALL_MARGIN_US 500 //interrupt latency + the hop's own setup
+#endif
+int ble_prepare_cpu_stall(uint32_t us)
+{
+	if(ble_conn_mode == ble_mode_connection)
+	{
+		//only between events: our reply is out (TX END turned the radio off) and the next hop
+		//(which starts listening ~760 us before the central's anchor) is far enough away
+		if(ble_conn_state != ble_conn_ok) return 0;
+		if(ble_radio_rxtx != ble_radio_tx) return 0;
+		if(NRF_RADIO->STATE != RADIO_STATE_STATE_Disabled) return 0;
+		return schedule_event_remaining_us() > us + BLE_CPU_STALL_MARGIN_US;
+	}
+	if(ble_conn_mode == ble_mode_advertising)
+	{
+		//advertising events are started from the main loop; only the listen window after an
+		//ADV_IND (SCAN_REQ / CONNECT_IND) needs interrupts. Close it unless a reply is on air.
+		uint32_t primask = __get_PRIMASK();
+		__disable_irq();
+		uint32_t st = NRF_RADIO->STATE;
+		int busy = (st >= RADIO_STATE_STATE_TxRu); //TXRU, TXIDLE, TX, TXDISABLE: SCAN_RSP on air
+		//a packet (maybe a CONNECT_IND) is coming in: address matched, END not yet handled
+		if(NRF_RADIO->EVENTS_ADDRESS) busy = 1;
+		if(micros() - ble_adv_addr_micros < 2200) busy = 1; //longest adv PDU on 1M: 2120 us
+		if(!busy)
+		{
+			NRF_RADIO->SHORTS = 0;
+			NRF_RADIO->TASKS_DISABLE = 1;
+			ble_conn_state = ble_adv_idle;
+		}
+		__set_PRIMASK(primask);
+		return !busy;
+	}
+	return 1;
+}
+
+uint16_t ble_get_conn_interval(void)
+{
+	if(ble_conn_mode != ble_mode_connection) return 0;
+	return ll_link.interval;
+}
+
+uint32_t ble_get_tx_setup_max_us(void)
+{
+#if URF_BLE_LL_STRICT_ACK
+	return ble_tx_setup_max_cycles / 64; //64 MHz core
+#else
+	return 0;
+#endif
+}
+
+int ble_get_max_tx_payload(void)
+{
+	int m = URF_BLE_LL_MAX_OCTETS;
+	if(ble_peer_max_rx_octets < m) m = ble_peer_max_rx_octets;
+	return m;
 }

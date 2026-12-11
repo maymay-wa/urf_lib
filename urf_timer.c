@@ -154,6 +154,26 @@ void schedule_event_adjust(int dt)
 	timed_event_adjustment_state = 1; //need to adjust
 }
 
+// Time until the next scheduled event (TIMER3 compare 0). The counter restarts at every compare,
+// so this is exact, including a pending schedule_event_shift() / adjustment.
+uint32_t schedule_event_remaining_us(void)
+{
+	NRF_TIMER3->TASKS_CAPTURE[3] = 1; //CC[3] is not used by the schedule/sub-events
+	int32_t left = (int32_t)(NRF_TIMER3->CC[0] - NRF_TIMER3->CC[3]);
+	return left > 0 ? (uint32_t)left / 16 : 0;
+}
+
+int schedule_event_shift(int dt)
+{
+	NRF_TIMER3->TASKS_CAPTURE[3] = 1; //CC[3] is not used by the schedule/sub-events
+	uint32_t cnt = NRF_TIMER3->CC[3];
+	uint32_t cc = NRF_TIMER3->CC[0] + dt;
+	if((int32_t)(cc - cnt) < 50*16) return 0;
+	NRF_TIMER3->CC[0] = cc;
+	timed_event_delayed = 1; //TIMER3_IRQHandler restores CC[0] = timed_event_period at this compare
+	return 1;
+}
+
 void schedule_event_cancel_sub1()
 {
 	timed_subevent1_enabled = 0;

@@ -88,6 +88,30 @@ int ble_get_conn_state();
 
 int ble_get_current_MTU();
 
+// AD structures sent in SCAN_RSP after our address (max 31 bytes). len 0 = address only.
+void ble_set_scan_response_data(const uint8_t *data, int len);
+
+// --- Available with URF_BLE_LL_STRICT_ACK=1 (the calls are harmless no-ops otherwise) ---
+// Ask the central for a Data Length Update (LL_LENGTH_REQ), once per connection.
+void ble_request_data_length(void);
+// Send an L2CAP LE Connection Parameter Update Request. Units: interval 1.25 ms,
+// latency in connection events, timeout 10 ms. Returns 0 if queued.
+int ble_request_conn_params(uint16_t interval_min, uint16_t interval_max, uint16_t latency, uint16_t timeout);
+// -1 no answer yet, 0 accepted, 1 rejected, 2 central did not understand the command
+int ble_get_conn_param_result(void);
+// Current connection interval (1.25 ms units), 0 when not connected
+uint16_t ble_get_conn_interval(void);
+// Largest LL payload we may send right now: min(our max, what the central can receive)
+int ble_get_max_tx_payload(void);
+// Longest time (us) from RX END interrupt entry to the reply being in place. The radio starts
+// transmitting ~140 us after RX END, so this must stay well under that. 0 without strict mode.
+uint32_t ble_get_tx_setup_max_us(void);
+// Call right before something that halts the CPU (and every interrupt) for up to `us`: a flash
+// write or page erase. 1 = go ahead now: connected and between connection events with enough
+// time before the next one, or advertising (the listen window is closed; a scanner just retries),
+// or the radio isn't in BLE use. 0 = not now, ask again on a later main-loop pass.
+int ble_prepare_cpu_stall(uint32_t us);
+
 void ble_peripheral_set_ER(uint8_t *er_text);
 void ble_peripheral_set_IR(uint8_t *ir_text);
 void ble_peripheral_generate_keys();

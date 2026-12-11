@@ -17,6 +17,10 @@ void schedule_subevent2(uint32_t steps_dt, void (*tm_event)(void));
 //void schedule_subevent(uint32_t steps_dt, void (*tm_event)(void));
 void schedule_event_delayed(uint32_t delay, uint32_t steps_dt, void (*tm_event)(void), int repeated);
 void schedule_event_adjust(int dt);
+//Moves the pending COMPARE[0] of the running schedule by dt steps, for this period only.
+//Returns 0 (and changes nothing) if the new compare time would be less than 50 us away.
+int schedule_event_shift(int dt);
+uint32_t schedule_event_remaining_us(void);
 void schedule_event_stop();
 void schedule_event_cancel_sub1();
 void schedule_event_cancel_sub2();
